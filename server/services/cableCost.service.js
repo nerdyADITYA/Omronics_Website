@@ -1,6 +1,7 @@
 import { cableCostRepository } from '../repositories/cableCost.repository.js';
 import { query } from '../config/database.js';
 import { AppError } from '../middlewares/error.middleware.js';
+import { formatPartCodeWithLength } from '../utils/partCode.js';
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
@@ -712,12 +713,17 @@ export class CableCostService {
         });
       }
 
+      // Substitute variable wildcard (xx, xxx, xxxx, etc.) in part_code with defaultLength if present
+      const effectivePartCode = (/x{2,}/i.test(partCode) && defaultLength)
+        ? formatPartCodeWithLength(partCode, defaultLength)
+        : partCode;
+
       const parsedPayload = {
         product_id: productId,
         product_name: canonicalProductName || productName,
         sub_product_id: subProductId,
         sub_product_name: canonicalSubProductName || rawSubProductName || null,
-        part_code: partCode,
+        part_code: effectivePartCode,
         frame_size: frameSize,
         motor_type: motorType,
         default_length: defaultLength,
@@ -737,7 +743,7 @@ export class CableCostService {
         image_urls: parsedImages,
       };
 
-      const cleanPart = String(partCode).trim().toLowerCase();
+      const cleanPart = String(effectivePartCode).trim().toLowerCase();
       const cleanMotor = String(motorType || '').trim().replace(/\s+/g, ' ').toLowerCase();
       const cleanFrame = String(frameSize || '').trim().toLowerCase();
 

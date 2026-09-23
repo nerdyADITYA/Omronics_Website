@@ -412,12 +412,13 @@ export function CableCalculator() {
 
   const handleAddDifferentLength = () => {
     if (!params.part_code) return;
-    const currentBase = getBasePartCodeTemplate(params.part_code);
+    const activeModel = distinctModelVariants.find((m) => m.model_group_key === selectedModelKey);
+    const baseTmpl = activeModel?.base_template || getBasePartCodeTemplate(params.part_code);
     const existingLens = availableVariantsForModel.map((v) => getVariantLength(v));
     const candidateLens = [1, 2, 3, 5, 8, 10, 15, 18, 20, 25, 30];
     const nextLen = candidateLens.find((l) => !existingLens.includes(l)) || (Math.max(...existingLens, 5) + 5);
 
-    const newPartCode = formatPartCodeWithLength(params.part_code, nextLen);
+    const newPartCode = formatPartCodeWithLength(baseTmpl, nextLen);
     setActiveVariantId(null);
     setParams((prev) => ({
       ...prev,
@@ -427,7 +428,7 @@ export function CableCalculator() {
     }));
     setFeedback({
       type: 'success',
-      message: `Cloned specifications from ${currentBase}. Set length to ${nextLen}m (${newPartCode}). Review details and click "Save Variant Setup" below to insert.`,
+      message: `Cloned specifications from ${baseTmpl}. Set length to ${nextLen}m (${newPartCode}). Review details and click "Save Variant Setup" below to insert.`,
     });
   };
 
@@ -1320,7 +1321,9 @@ export function CableCalculator() {
                           const lenVal = parseFloat(e.target.value) || 1;
                           let updatedPartCode = params.part_code;
                           if (!activeVariantId && params.part_code) {
-                            updatedPartCode = formatPartCodeWithLength(params.part_code, lenVal);
+                            const activeModel = distinctModelVariants.find((m) => m.model_group_key === selectedModelKey);
+                            const baseTmpl = activeModel?.base_template || getBasePartCodeTemplate(params.part_code);
+                            updatedPartCode = formatPartCodeWithLength(baseTmpl, lenVal);
                           }
                           setParams((prev) => ({
                             ...prev,

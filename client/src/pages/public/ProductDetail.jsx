@@ -285,8 +285,11 @@ export function ProductDetail() {
 
   const lenNumber = Number(selectedLength) || 5;
 
+  const currentModel = distinctModelVariants.find((m) => m.model_group_key === selectedModelKey);
+  const modelBaseTmpl = currentModel?.base_template || (selectedVariant ? getBasePartCodeTemplate(selectedVariant.part_code) : '');
+
   const dynamicPartCode = selectedVariant
-    ? formatPartCodeWithLength(selectedVariant.part_code, lenNumber)
+    ? formatPartCodeWithLength(selectedVariant.part_code, lenNumber, modelBaseTmpl)
     : '';
 
   // Check if active selectedLength matches an existing variant record with an exact calculated_price

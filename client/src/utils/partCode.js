@@ -10,15 +10,16 @@
 /**
  * Derives the canonical base model template from any specific length part code.
  * (e.g. ACS3-CAEN0105 -> ACS3-CAEN01xx, VW3M8B11R05 -> VW3M8B11Rxx, 
- *       MR-EKCBL8M-L -> MR-EKCBLxxM-L, S6-L-B107-20.0 -> S6-L-B107-xx.x)
+ *       MR-EKCBL8M-L -> MR-EKCBLxxM-L, S6-L-B107-20.0 -> S6-L-B107-xx.x,
+ *       R88A-CA1A003S -> R88A-CA1AxxxS, R88A-CA1A005SF -> R88A-CA1AxxxSF)
  */
 export function getBasePartCodeTemplate(partCode) {
   if (!partCode) return '';
   let str = String(partCode).trim();
 
-  // 1. If partCode already contains explicit wildcard ('xx', 'xx.x', 'xxM', 'xxx', 'xxxx'),
+  // 1. If partCode already contains explicit wildcard ('xx', 'xxx', 'xxxx', 'xx.x', 'xxM', etc.),
   // it is ALREADY the canonical base model template!
-  if (/xx/i.test(str)) {
+  if (/x{2,}/i.test(str)) {
     return str;
   }
 
@@ -43,7 +44,15 @@ export function getBasePartCodeTemplate(partCode) {
     return str.replace(/-\d+$/, '-xxM');
   }
 
-  // 6. Universal trailing length digits (2 digits at end of alphanumeric code)
+  // 6. Infix length digits before trailing letter suffix (e.g. R88A-CA1A001S -> R88A-CA1AxxxS, R88A-CA1A003SF -> R88A-CA1AxxxSF)
+  // Length digits in servo cables start with 0 for <100m (e.g. 001, 003, 005, 010, 020) or are 3-4 digits before letter suffix
+  const infixMatch = str.match(/(?<=[A-Za-z0-9_-])(0\d{1,4}|\d{3,4})(?=[A-Za-z]{1,4}$)/);
+  if (infixMatch) {
+    const padLen = infixMatch[1].length;
+    return str.substring(0, infixMatch.index) + 'x'.repeat(padLen) + str.substring(infixMatch.index + padLen);
+  }
+
+  // 7. Universal trailing length digits (2 digits at end of alphanumeric code)
   // (e.g. ACS3-CAEN0105 -> ACS3-CAEN01xx, VW3M8B11R05 -> VW3M8B11Rxx,
   //       ASD-CAPW2105 -> ASD-CAPW21xx, ASDBCAEN0120 -> ASDBCAEN01xx)
   if (str.length >= 6 && /[A-Za-z0-9_-]\d{2}$/.test(str)) {
@@ -56,58 +65,58 @@ export function getBasePartCodeTemplate(partCode) {
 /**
  * Formats a canonical base template with a specific length.
  * Inverse of getBasePartCodeTemplate.
+ * Supports any number of wildcard 'x' characters (xx, xxx, xxxx, xxxxx, etc.)
+ * located anywhere in the part code (infix or suffix).
  */
-export function formatPartCodeWithLength(basePartCode, length) {
-  if (!basePartCode) return '';
+export function formatPartCodeWithLength(basePartCode, length, knownBaseTemplate = null) {
+  if (!basePartCode && !knownBaseTemplate) return '';
+  let template = String(knownBaseTemplate || basePartCode).trim();
   const lenNum = Number(length) || 5;
-  const decimalSuffix = lenNum < 10 ? `0${lenNum.toFixed(1)}` : `${lenNum.toFixed(1)}`;
-  const twoDigitSuffix = lenNum < 10 ? `0${Math.round(lenNum)}` : `${Math.round(lenNum)}`;
-  const threeDigitSuffix = lenNum < 10 ? `00${Math.round(lenNum)}` : lenNum < 100 ? `0${Math.round(lenNum)}` : `${Math.round(lenNum)}`;
-  const meterSuffix = `${lenNum}M`;
 
-  let result = String(basePartCode).trim();
-
-  // 1. Explicit 'xx.x' wildcard (e.g. S6-L-B107-xx.x -> S6-L-B107-20.0)
-  if (/xx\.x/i.test(result)) {
-    return result.replace(/xx\.x/gi, decimalSuffix);
+  // If no wildcard found in template, attempt to recover base template
+  if (!/x{2,}/i.test(template)) {
+    template = getBasePartCodeTemplate(template);
   }
 
-  // 2. Explicit 'xxM' wildcard (e.g. MR-J3ENSCBLxxM-L -> MR-J3ENSCBL20M-L)
-  if (/xxM/i.test(result)) {
-    return result.replace(/xxM/gi, meterSuffix);
+  // 1. Explicit decimal wildcard like xx.x or xxx.x (e.g. S6-L-B107-xx.x -> S6-L-B107-20.0)
+  const decMatch = template.match(/(x+)\.x+/i);
+  if (decMatch) {
+    const padLen = decMatch[1].length;
+    const dec = lenNum < 10 ? String(lenNum.toFixed(1)).padStart(padLen + 2, '0') : lenNum.toFixed(1);
+    return template.replace(/x+\.x+/gi, dec);
   }
 
-  // 3. Explicit 'xxx' wildcard (e.g. CBL-xxx-PWR -> CBL-020-PWR)
-  if (/xxx/i.test(result)) {
-    return result.replace(/xxx/gi, threeDigitSuffix);
+  // 2. Explicit meter wildcard like xxM or xxxM (e.g. MR-J3ENSCBLxxM-L -> MR-J3ENSCBL20M-L)
+  if (/x+M/i.test(template)) {
+    return template.replace(/x+M/gi, `${lenNum}M`);
   }
 
-  // 4. Explicit 'xx' wildcard anywhere (e.g. ACS3-CAEN01xx -> ACS3-CAEN0105, VW3M8B11Rxx -> VW3M8B11R05)
-  if (/xx/i.test(result)) {
-    return result.replace(/xx/gi, twoDigitSuffix);
+  // 3. Dynamic wildcard sequence of N x's anywhere (xx, xxx, xxxx, xxxxx, etc.)
+  // (e.g. ASD-CAPW22xx -> ASD-CAPW2205, R88A-CA1AxxxS -> R88A-CA1A005S, CBL-xxxx-PWR -> CBL-0005-PWR)
+  const xMatch = template.match(/(x{2,})/i);
+  if (xMatch) {
+    const padLen = xMatch[1].length;
+    const padded = String(Math.round(lenNum)).padStart(padLen, '0');
+    return template.replace(/x{2,}/i, padded);
   }
 
-  // 5. Trailing decimal like "-05.0"
-  if (/-\d{1,2}\.\d+$/.test(result)) {
-    return result.replace(/-\d{1,2}\.\d+$/, `-${decimalSuffix}`);
+  // 4. Trailing decimal like "-05.0"
+  if (/-\d{1,2}\.\d+$/.test(template)) {
+    const dec = lenNum < 10 ? `0${lenNum.toFixed(1)}` : `${lenNum.toFixed(1)}`;
+    return template.replace(/-\d{1,2}\.\d+$/, `-${dec}`);
   }
 
-  // 6. Infix or suffix meter token
-  if (/(?:CBL|-|\b)\d+M(?=[A-Za-z0-9/_-]|$)/i.test(result)) {
-    return result.replace(/(\d+)M(?=[A-Za-z0-9/_-]|$)/gi, meterSuffix);
+  // 5. Infix or suffix meter token (e.g. CBL8M-L -> CBL20M-L)
+  if (/(?:CBL|-|\b)\d+M(?=[A-Za-z0-9/_-]|$)/i.test(template)) {
+    return template.replace(/(\d+)M(?=[A-Za-z0-9/_-]|$)/gi, `${lenNum}M`);
   }
 
-  // 7. Trailing hyphenated integer like "-5"
-  if (/-\d+$/.test(result)) {
-    return result.replace(/-\d+$/, `-${lenNum}`);
+  // 6. Trailing hyphenated integer like "-5"
+  if (/-\d+$/.test(template)) {
+    return template.replace(/-\d+$/, `-${lenNum}`);
   }
 
-  // 8. Trailing 2-digit length
-  if (result.length >= 6 && /[A-Za-z0-9_-]\d{2}$/.test(result)) {
-    return result.replace(/\d{2}$/, twoDigitSuffix);
-  }
-
-  return `${result}-${meterSuffix}`;
+  return `${template}-${lenNum}M`;
 }
 
 /**
@@ -122,7 +131,7 @@ export function getVariantLength(variant) {
   const pc = String(variant.part_code || '');
 
   // If part code has explicit wildcard 'xx', default to 5
-  if (/xx/i.test(pc)) return 5;
+  if (/x{2,}/i.test(pc)) return 5;
 
   // Decimal suffix: -05.0, -20.0
   const decMatch = pc.match(/-(\d{1,2})\.\d+$/);
@@ -131,6 +140,10 @@ export function getVariantLength(variant) {
   // Meter suffix/infix: 8M, 12M
   const mMatch = pc.match(/(?:CBL|-|\b)(\d+)M(?:[A-Za-z0-9/_-]|$)/i);
   if (mMatch) return Number(mMatch[1]);
+
+  // Infix length digits before letter suffix (e.g. R88A-CA1A003S -> 3, R88A-CA1A015SF -> 15)
+  const infixMatch = pc.match(/(?<=[A-Za-z0-9_-])(0\d{1,4}|\d{3,4})(?=[A-Za-z]{1,4}$)/);
+  if (infixMatch) return Number(infixMatch[1]);
 
   // Trailing 2 digits (e.g. ACS3-CAEN0105 -> 5, VW3M8B11R20 -> 20)
   const trailingMatch = pc.match(/[A-Za-z0-9_-](\d{2})$/);
