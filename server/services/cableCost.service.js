@@ -847,6 +847,28 @@ export class CableCostService {
       totalProcessed: insertedCount + updatedCount,
     };
   }
+
+  /**
+   * Batch rename a cable model's part code prefix (and optional suffix) across all length variants
+   */
+  async renameModelPartCodes({ productId, oldModelGroupKey, newPrefix, newSuffix = null }) {
+    if (!productId) {
+      throw new AppError('Product ID is required.', 400);
+    }
+    if (!oldModelGroupKey || !String(oldModelGroupKey).trim()) {
+      throw new AppError('Target part code model is required.', 400);
+    }
+    if (!newPrefix || !String(newPrefix).trim()) {
+      throw new AppError('New part code prefix cannot be empty.', 400);
+    }
+
+    return cableCostRepository.renameModelPartCodes({
+      productId: Number(productId),
+      oldModelGroupKey: String(oldModelGroupKey).trim(),
+      newPrefix: String(newPrefix).trim(),
+      newSuffix: newSuffix !== null && newSuffix !== undefined ? String(newSuffix).trim() : null,
+    });
+  }
 }
 
 export const cableCostService = new CableCostService();

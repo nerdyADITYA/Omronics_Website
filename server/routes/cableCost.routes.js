@@ -13,6 +13,7 @@ import {
   exportExcel,
   analyzeImport,
   executeImport,
+  renamePartCode,
 } from '../controllers/cableCost.controller.js';
 import { verifyToken } from '../middlewares/auth.middleware.js';
 
@@ -32,6 +33,7 @@ router.post('/', saveConfiguration);
 router.post('/bulk-delete', bulkDeleteConfigurations);
 router.delete('/:id', deleteConfiguration);
 router.post('/sync-price', syncSellingPrice);
+router.patch('/rename-partcode', renamePartCode);
 
 // Excel Import Routes
 router.post('/analyze-import', upload.single('file'), analyzeImport);

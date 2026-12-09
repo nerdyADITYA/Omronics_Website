@@ -162,3 +162,83 @@ export function getModelGroupKey(partCode, motorType = '') {
   const motor = (motorType || '').trim().replace(/\s+/g, ' ').toLowerCase();
   return motor ? `${base}__${motor}` : base;
 }
+
+/**
+ * Decomposes any part code or canonical template into editable prefix, locked length token, and optional suffix.
+ * Examples:
+ * - ASD-CAEN1005   -> { baseTemplate: 'ASD-CAEN10xx',    prefix: 'ASD-CAEN10',  lengthToken: 'xx',   suffix: '' }
+ * - S6-L-B107-20.0 -> { baseTemplate: 'S6-L-B107-xx.x',  prefix: 'S6-L-B107-',  lengthToken: 'xx.x', suffix: '' }
+ * - MR-EKCBL8M-L   -> { baseTemplate: 'MR-EKCBLxxM-L',   prefix: 'MR-EKCBL',    lengthToken: 'xxM',  suffix: '-L' }
+ * - R88A-CA1A003SF -> { baseTemplate: 'R88A-CA1AxxxSF',  prefix: 'R88A-CA1A',   lengthToken: 'xxx',  suffix: 'SF' }
+ */
+export function splitPartCodeTemplate(partCode) {
+  const baseTemplate = getBasePartCodeTemplate(partCode);
+  if (!baseTemplate) {
+    return { baseTemplate: '', prefix: '', lengthToken: '', suffix: '' };
+  }
+
+  // 1. Decimal wildcard: xx.x, xxx.x
+  const decMatch = baseTemplate.match(/(x+\.x+)/i);
+  if (decMatch) {
+    return {
+      baseTemplate,
+      prefix: baseTemplate.slice(0, decMatch.index),
+      lengthToken: decMatch[1],
+      suffix: baseTemplate.slice(decMatch.index + decMatch[1].length),
+    };
+  }
+
+  // 2. Meter wildcard: xxM, xxxM
+  const meterMatch = baseTemplate.match(/(x{2,}M)/i);
+  if (meterMatch) {
+    return {
+      baseTemplate,
+      prefix: baseTemplate.slice(0, meterMatch.index),
+      lengthToken: meterMatch[1],
+      suffix: baseTemplate.slice(meterMatch.index + meterMatch[1].length),
+    };
+  }
+
+  // 3. Generic wildcard sequence: xx, xxx, xxxx
+  const xMatch = baseTemplate.match(/(x{2,})/i);
+  if (xMatch) {
+    return {
+      baseTemplate,
+      prefix: baseTemplate.slice(0, xMatch.index),
+      lengthToken: xMatch[1],
+      suffix: baseTemplate.slice(xMatch.index + xMatch[1].length),
+    };
+  }
+
+  // 4. Standalone code without a length token
+  return {
+    baseTemplate,
+    prefix: baseTemplate,
+    lengthToken: '',
+    suffix: '',
+  };
+}
+
+/**
+ * Computes the renamed concrete part code for a variant while preserving its length segment.
+ */
+export function buildRenamedPartCode(variant, newPrefix, newSuffix = null) {
+  const rawPartCode = typeof variant === 'string' ? variant : String(variant?.part_code || '').trim();
+  const { lengthToken, suffix: currentSuffix } = splitPartCodeTemplate(rawPartCode);
+  const cleanPrefix = String(newPrefix ?? '').trim();
+  const cleanSuffix = newSuffix !== null && newSuffix !== undefined ? String(newSuffix).trim() : currentSuffix;
+
+  if (!lengthToken) {
+    return `${cleanPrefix}${cleanSuffix}`;
+  }
+
+  const newTemplate = `${cleanPrefix}${lengthToken}${cleanSuffix}`;
+
+  // If the stored part code itself was a wildcard template, keep it as a wildcard template
+  if (/x{2,}/i.test(rawPartCode)) {
+    return newTemplate;
+  }
+
+  const length = typeof variant === 'string' ? getVariantLength({ part_code: variant }) : getVariantLength(variant);
+  return formatPartCodeWithLength(newTemplate, length, newTemplate);
+}

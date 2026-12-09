@@ -166,3 +166,45 @@ export async function executeImport(req, res) {
     return sendError(res, err.message || 'Failed to execute batch import.', err.statusCode || 500);
   }
 }
+
+export async function renamePartCode(req, res) {
+  try {
+    const { productId, oldModelGroupKey, newPrefix, newSuffix } = req.body;
+    const result = await cableCostService.renameModelPartCodes({
+      productId,
+      oldModelGroupKey,
+      newPrefix,
+      newSuffix,
+    });
+
+    req._auditLogged = true;
+    auditLogService.logAction({
+      admin_id: req.user?.id || null,
+      admin_name: req.user?.full_name || null,
+      admin_email: req.user?.email || null,
+      action: 'RENAME_PARTCODE',
+      entity_type: 'CableCost',
+      entity_id: String(productId || ''),
+      page: req.headers['x-admin-page'] || '/admin/cable-calculator',
+      method: 'PATCH',
+      endpoint: req.originalUrl,
+      ip_address: req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || '127.0.0.1',
+      user_agent: req.headers['user-agent'] || null,
+      status: 'SUCCESS',
+      details: {
+        productId,
+        oldBaseTemplate: result.oldBaseTemplate,
+        newBaseTemplate: result.newBaseTemplate,
+        updatedCount: result.updatedCount,
+      },
+    });
+
+    return sendSuccess(
+      res,
+      result,
+      `Successfully renamed ${result.updatedCount} part code variant(s) from ${result.oldBaseTemplate} to ${result.newBaseTemplate}.`
+    );
+  } catch (err) {
+    return sendError(res, err.message || 'Failed to rename part code.', err.statusCode || 500);
+  }
+}

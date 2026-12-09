@@ -36,11 +36,13 @@ import {
   formatPartCodeWithLength,
   getVariantLength,
   getModelGroupKey,
+  splitPartCodeTemplate,
+  buildRenamedPartCode,
 } from '../../utils/partCode';
 
 
 export function CableCalculator() {
-  const [activeTab, setActiveTab] = useState('calculator'); // 'calculator' | 'setup'
+  const [activeTab, setActiveTab] = useState('calculator'); // 'calculator' | 'rename' | 'setup'
   const [servoProducts, setServoProducts] = useState([]);
   const [selectedProductId, setSelectedProductId] = useState('');
   const [configurations, setConfigurations] = useState([]);
@@ -83,10 +85,22 @@ export function CableCalculator() {
   const [variantDropdownOpen, setVariantDropdownOpen] = useState(false);
   const [variantSearchQuery, setVariantSearchQuery] = useState('');
 
+  // Rename Part Code Tab State
+  const renameDropdownRef = useRef(null);
+  const [renameDropdownOpen, setRenameDropdownOpen] = useState(false);
+  const [renameSearchQuery, setRenameSearchQuery] = useState('');
+  const [renameModelKey, setRenameModelKey] = useState('');
+  const [renamePrefix, setRenamePrefix] = useState('');
+  const [renameSuffix, setRenameSuffix] = useState('');
+  const [renaming, setRenaming] = useState(false);
+
   useEffect(() => {
     const handleClickOutside = (event) => {
       if (variantDropdownRef.current && !variantDropdownRef.current.contains(event.target)) {
         setVariantDropdownOpen(false);
+      }
+      if (renameDropdownRef.current && !renameDropdownRef.current.contains(event.target)) {
+        setRenameDropdownOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -836,6 +850,148 @@ export function CableCalculator() {
 
   const currentProduct = servoProducts.find((p) => String(p.id) === String(selectedProductId));
 
+  // Sync rename editor fields whenever the selected model for rename changes
+  const selectModelForRename = (modelKey, modelsList = distinctModelVariants) => {
+    setRenameModelKey(modelKey);
+    const targetModel = modelsList.find((m) => m.model_group_key === modelKey);
+    if (targetModel) {
+      const parts = splitPartCodeTemplate(targetModel.base_template);
+      setRenamePrefix(parts.prefix);
+      setRenameSuffix(parts.suffix);
+    } else {
+      setRenamePrefix('');
+      setRenameSuffix('');
+    }
+  };
+
+  const openRenameTabForModel = (modelKey = selectedModelKey) => {
+    const fallbackKey = modelKey || distinctModelVariants[0]?.model_group_key || '';
+    selectModelForRename(fallbackKey, distinctModelVariants);
+    setActiveTab('rename');
+  };
+
+  useEffect(() => {
+    if (activeTab !== 'rename') return;
+    if (distinctModelVariants.length === 0) {
+      setRenameModelKey('');
+      setRenamePrefix('');
+      setRenameSuffix('');
+      return;
+    }
+    const exists = distinctModelVariants.some((m) => m.model_group_key === renameModelKey);
+    if (!exists) {
+      const preferred =
+        selectedModelKey && distinctModelVariants.some((m) => m.model_group_key === selectedModelKey)
+          ? selectedModelKey
+          : distinctModelVariants[0].model_group_key;
+      selectModelForRename(preferred, distinctModelVariants);
+    }
+  }, [activeTab, selectedProductId, productVariants]);
+
+  // Derived data for Rename Part Code tab
+  const selectedRenameModel = distinctModelVariants.find((m) => m.model_group_key === renameModelKey) || null;
+  const renameTemplateInfo = selectedRenameModel
+    ? splitPartCodeTemplate(selectedRenameModel.base_template)
+    : { baseTemplate: '', prefix: '', lengthToken: '', suffix: '' };
+
+  const renameAffectedVariants = selectedRenameModel
+    ? productVariants
+        .filter((v) => getModelGroupKey(v.part_code, v.motor_type) === renameModelKey)
+        .sort((a, b) => getVariantLength(a) - getVariantLength(b))
+    : [];
+
+  const renameTargetIdSet = new Set(renameAffectedVariants.map((v) => String(v.id)));
+  const existingOtherVariantKeys = new Set(
+    productVariants
+      .filter((v) => !renameTargetIdSet.has(String(v.id)))
+      .map((v) => `${String(v.part_code || '').trim().toLowerCase()}__${(v.motor_type || '').trim().toLowerCase()}`)
+  );
+
+  const newComposedTemplate = selectedRenameModel
+    ? renameTemplateInfo.lengthToken
+      ? `${renamePrefix.trim()}${renameTemplateInfo.lengthToken}${renameSuffix.trim()}`
+      : `${renamePrefix.trim()}${renameSuffix.trim()}`
+    : '';
+
+  const seenBatchKeys = new Set();
+  const renamePreviewRows = renameAffectedVariants.map((v) => {
+    const newPartCode = buildRenamedPartCode(v, renamePrefix, renameTemplateInfo.suffix ? renameSuffix : null);
+    const conflictKey = `${newPartCode.toLowerCase()}__${(v.motor_type || '').trim().toLowerCase()}`;
+    const isDuplicateInBatch = seenBatchKeys.has(conflictKey);
+    seenBatchKeys.add(conflictKey);
+    const hasConflict = existingOtherVariantKeys.has(conflictKey) || isDuplicateInBatch;
+    return {
+      id: v.id,
+      length: getVariantLength(v),
+      motor_type: v.motor_type || '',
+      frame_size: v.frame_size || '',
+      sub_product_name: v.sub_product_title || v.sub_product_name || '',
+      oldPartCode: v.part_code,
+      newPartCode,
+      hasConflict,
+    };
+  });
+
+  const hasAnyRenameConflict = renamePreviewRows.some((r) => r.hasConflict);
+  const isRenameUnchanged =
+    Boolean(selectedRenameModel) &&
+    newComposedTemplate.toLowerCase() === renameTemplateInfo.baseTemplate.toLowerCase();
+  const canSubmitRename = Boolean(
+    selectedProductId &&
+      selectedRenameModel &&
+      renamePrefix.trim().length > 0 &&
+      !isRenameUnchanged &&
+      !hasAnyRenameConflict &&
+      !renaming
+  );
+
+  const handleExecutePartCodeRename = async () => {
+    if (!canSubmitRename) return;
+    setRenaming(true);
+    setFeedback(null);
+    try {
+      const res = await api.patch('/cable-costs/rename-partcode', {
+        productId: Number(selectedProductId),
+        oldModelGroupKey: renameModelKey,
+        newPrefix: renamePrefix.trim(),
+        newSuffix: renameTemplateInfo.suffix ? renameSuffix.trim() : null,
+      });
+
+      if (res.success && res.data) {
+        setFeedback({
+          type: 'success',
+          message:
+            res.message ||
+            `Successfully renamed ${res.data.updatedCount} variant(s) to ${res.data.newBaseTemplate}.`,
+        });
+
+        const firstRenamedId = res.data.changes?.[0]?.id || null;
+        const newKey = res.data.newModelGroupKey || '';
+        const newParts = splitPartCodeTemplate(res.data.newBaseTemplate || '');
+
+        setRenameModelKey(newKey);
+        setRenamePrefix(newParts.prefix);
+        setRenameSuffix(newParts.suffix);
+
+        await Promise.all([
+          fetchProductVariants(selectedProductId, firstRenamedId),
+          fetchFilterOptions(filterProductName),
+          fetchOverviewData(currentPage, itemsPerPage, filterProductName, 'ALL'),
+        ]);
+        if (filterPartCode !== 'ALL') {
+          setFilterPartCode('ALL');
+        }
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err.message || 'Failed to rename part code prefix.',
+      });
+    } finally {
+      setRenaming(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="p-12 text-center text-slate-500 font-medium">
@@ -886,20 +1042,29 @@ export function CableCalculator() {
         </div>
 
         {/* Tab Switcher Navigation */}
-        <div className="flex items-center space-x-1.5 bg-[#F3F9FB] dark:bg-[#0f1b36] p-1 rounded-xl border border-[#87C0CD]/30 dark:border-[#233554] shrink-0">
+        <div className="flex items-center space-x-1.5 bg-[#F3F9FB] dark:bg-[#0f1b36] p-1 rounded-xl border border-[#87C0CD]/30 dark:border-[#233554] shrink-0 flex-wrap">
           <button
             onClick={() => setActiveTab('calculator')}
             className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-              activeTab === 'calculator' ? 'bg-[#226597] text-white shadow-sm' : 'text-slate-600 hover:text-[#113F67]'
+              activeTab === 'calculator' ? 'bg-[#226597] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-[#113F67]'
             }`}
           >
             <Sliders className="w-3.5 h-3.5" />
             <span>Interactive Calculator</span>
           </button>
           <button
+            onClick={() => openRenameTabForModel(selectedModelKey)}
+            className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              activeTab === 'rename' ? 'bg-[#226597] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-[#113F67]'
+            }`}
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+            <span>Rename Part Code</span>
+          </button>
+          <button
             onClick={() => setActiveTab('setup')}
             className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
-              activeTab === 'setup' ? 'bg-[#226597] text-white shadow-sm' : 'text-slate-600 hover:text-[#113F67]'
+              activeTab === 'setup' ? 'bg-[#226597] text-white shadow-sm' : 'text-slate-600 dark:text-slate-300 hover:text-[#113F67]'
             }`}
           >
             <Settings2 className="w-3.5 h-3.5" />
@@ -1140,6 +1305,17 @@ export function CableCalculator() {
                         </div>
                       )}
                     </div>
+
+                    {selectedModelKey && (
+                      <button
+                        type="button"
+                        onClick={() => openRenameTabForModel(selectedModelKey)}
+                        className="h-10 px-3 text-xs font-bold bg-sky-50 dark:bg-[#0f1b36] hover:bg-[#226597] text-[#226597] dark:text-[#38bdf8] hover:text-white border border-[#87C0CD]/50 dark:border-[#233554] rounded-xl transition flex items-center cursor-pointer shrink-0 shadow-xs"
+                        title="Rename part code prefix across all saved lengths"
+                      >
+                        <Edit3 className="w-3.5 h-3.5 shrink-0" />
+                      </button>
+                    )}
 
                     {activeVariantId && (
                       <button
@@ -1688,8 +1864,367 @@ export function CableCalculator() {
             </div>
           </div>
         </div>
+      ) : activeTab === 'rename' ? (
+        /* Tab 2: Batch Rename Part Code Prefix Across All Lengths */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Left Column: Product/Model Selection & Segmented Prefix Editor */}
+          <div className="lg:col-span-5 space-y-5 min-w-0">
+            <div className="bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-2xl p-5 space-y-4 shadow-sm">
+              <div className="flex items-center justify-between border-b border-[#87C0CD]/20 dark:border-[#233554] pb-3">
+                <div className="flex items-center space-x-2">
+                  <Edit3 className="w-4 h-4 text-[#226597] dark:text-[#38bdf8]" />
+                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#113F67] dark:text-slate-100">
+                    1. Select Product & Part Code Model
+                  </h2>
+                </div>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 dark:bg-[#0f1b36] text-[#226597] dark:text-[#38bdf8] border border-[#87C0CD]/30 dark:border-[#233554]">
+                  Atomic Batch Rename
+                </span>
+              </div>
+
+              {/* Target Product Selector */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-[#113F67] dark:text-slate-300 block">
+                  Target Product *
+                </label>
+                <select
+                  value={selectedProductId}
+                  onChange={(e) => {
+                    const prodId = e.target.value;
+                    setSelectedProductId(prodId);
+                    setSelectedModelKey('');
+                    setRenameModelKey('');
+                    setActiveVariantId(null);
+                    fetchProductVariants(prodId);
+                    fetchProductSubProducts(prodId);
+                  }}
+                  className="w-full h-10 px-3 bg-[#F3F9FB] dark:bg-[#0f1b36] border border-[#87C0CD]/40 dark:border-[#233554] rounded-xl text-xs text-[#113F67] dark:text-slate-200 font-bold focus:outline-none focus:border-[#226597]"
+                >
+                  {servoProducts.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.product_name} {p.model_number ? `(${p.model_number})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Searchable Part Code Model Dropdown */}
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold text-[#113F67] dark:text-slate-300 block">
+                  Part Code Model ({distinctModelVariants.length})
+                </label>
+                <div className="relative" ref={renameDropdownRef}>
+                  <button
+                    type="button"
+                    onClick={() => setRenameDropdownOpen(!renameDropdownOpen)}
+                    disabled={loadingVariants || distinctModelVariants.length === 0}
+                    className="w-full h-10 px-3 bg-[#F3F9FB] dark:bg-[#0f1b36] border border-[#87C0CD]/40 dark:border-[#233554] rounded-xl text-xs font-bold text-[#113F67] dark:text-slate-200 focus:outline-none focus:border-[#226597] flex items-center justify-between cursor-pointer text-left disabled:opacity-50"
+                  >
+                    <div className="truncate pr-2 min-w-0 flex-1">
+                      {selectedRenameModel ? (
+                        <span className="truncate block">
+                          <span className="font-mono text-[#226597] dark:text-[#38bdf8] font-extrabold">
+                            {selectedRenameModel.base_template}
+                          </span>
+                          {selectedRenameModel.motor_type && (
+                            <span className="text-slate-500 dark:text-slate-400 font-semibold ml-1.5 text-[10px]">
+                              ({selectedRenameModel.motor_type})
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 font-medium">
+                          {loadingVariants ? 'Loading models...' : 'No part code models found'}
+                        </span>
+                      )}
+                    </div>
+                    <ChevronRight
+                      className={`w-3.5 h-3.5 text-slate-400 transform transition-transform shrink-0 ${
+                        renameDropdownOpen ? '-rotate-90' : 'rotate-90'
+                      }`}
+                    />
+                  </button>
+
+                  {renameDropdownOpen && (
+                    <div className="absolute top-full left-0 right-0 z-50 mt-1 bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-xl shadow-2xl overflow-hidden">
+                      {distinctModelVariants.length > 5 && (
+                        <div className="p-2 border-b border-[#87C0CD]/30 dark:border-[#233554] bg-[#F3F9FB] dark:bg-[#0f1b36]">
+                          <input
+                            type="text"
+                            placeholder="Search Part Code Model or Motor Spec..."
+                            value={renameSearchQuery}
+                            onChange={(e) => setRenameSearchQuery(e.target.value)}
+                            className="w-full px-3 py-1.5 bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-lg text-xs font-bold text-[#113F67] dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-[#226597]"
+                            autoFocus
+                          />
+                        </div>
+                      )}
+                      <div className="max-h-64 overflow-y-auto divide-y divide-[#87C0CD]/10 dark:divide-[#233554]/50 py-1">
+                        {distinctModelVariants
+                          .filter((m) => {
+                            if (!renameSearchQuery.trim()) return true;
+                            const q = renameSearchQuery.toLowerCase();
+                            return (
+                              (m.base_template && m.base_template.toLowerCase().includes(q)) ||
+                              (m.part_code && m.part_code.toLowerCase().includes(q)) ||
+                              (m.motor_type && m.motor_type.toLowerCase().includes(q))
+                            );
+                          })
+                          .map((m) => {
+                            const lengthCount = productVariants.filter(
+                              (v) => getModelGroupKey(v.part_code, v.motor_type) === m.model_group_key
+                            ).length;
+                            const isSelected = m.model_group_key === renameModelKey;
+                            return (
+                              <button
+                                key={m.model_group_key}
+                                type="button"
+                                onClick={() => {
+                                  selectModelForRename(m.model_group_key);
+                                  setRenameDropdownOpen(false);
+                                  setRenameSearchQuery('');
+                                }}
+                                className={`w-full px-3.5 py-2.5 text-left text-xs transition flex items-center justify-between cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#E4F1F5] dark:bg-[#1e2e4a] text-[#226597] dark:text-[#38bdf8] font-extrabold border-l-4 border-[#226597]'
+                                    : 'text-[#113F67] dark:text-slate-200 hover:bg-[#F3F9FB] dark:hover:bg-[#111c33] font-semibold'
+                                }`}
+                              >
+                                <div className="flex flex-col space-y-0.5 min-w-0 pr-2">
+                                  <span className="font-mono text-xs font-bold truncate">{m.base_template}</span>
+                                  {m.motor_type && (
+                                    <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium truncate">
+                                      {m.motor_type}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#0f1b36] text-slate-600 dark:text-slate-300 shrink-0">
+                                  {lengthCount} {lengthCount === 1 ? 'length' : 'lengths'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Step 2: Segmented Prefix Editor */}
+            {selectedRenameModel && (
+              <div className="bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-2xl p-5 space-y-4 shadow-sm">
+                <div className="flex items-center space-x-2 border-b border-[#87C0CD]/20 dark:border-[#233554] pb-3">
+                  <FileCode className="w-4 h-4 text-[#226597] dark:text-[#38bdf8]" />
+                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#113F67] dark:text-slate-100">
+                    2. Edit Part Code Prefix
+                  </h2>
+                </div>
+
+                <div className="p-3 rounded-xl bg-[#F3F9FB] dark:bg-[#0f1b36] border border-[#87C0CD]/30 dark:border-[#233554] flex items-start space-x-2.5">
+                  <Info className="w-4 h-4 text-[#226597] dark:text-[#38bdf8] shrink-0 mt-0.5" />
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Only the model prefix is edited. Each saved length variant ({renameAffectedVariants.map((v) => `${getVariantLength(v)}m`).join(', ')}) will automatically preserve its length digits, pricing, images, and sub-product mapping.
+                  </p>
+                </div>
+
+                {/* Segmented Input Row: [ Prefix ] [ Locked Length Token ] [ Optional Suffix ] */}
+                <div className="space-y-2">
+                  <label className="text-[11px] font-bold text-[#113F67] dark:text-slate-300 block">
+                    Part Code Structure
+                  </label>
+                  <div className="flex items-stretch gap-2">
+                    <div className="flex-1 min-w-0">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
+                        Prefix (Editable)
+                      </span>
+                      <input
+                        type="text"
+                        value={renamePrefix}
+                        onChange={(e) => setRenamePrefix(e.target.value)}
+                        placeholder="e.g. ASD-CAEN10"
+                        className="w-full h-10 px-3 bg-white dark:bg-[#0b1329] border-2 border-[#226597]/60 dark:border-[#38bdf8]/60 rounded-xl font-mono text-xs font-extrabold text-[#113F67] dark:text-slate-100 focus:outline-none focus:border-[#226597] dark:focus:border-[#38bdf8]"
+                      />
+                    </div>
+
+                    {renameTemplateInfo.lengthToken && (
+                      <div className="shrink-0">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
+                          Length
+                        </span>
+                        <div
+                          className="h-10 px-3 rounded-xl bg-slate-100 dark:bg-[#0f1b36] border border-slate-300 dark:border-[#233554] flex items-center justify-center font-mono text-xs font-extrabold text-slate-500 dark:text-slate-400 select-none"
+                          title="Length segment is locked and preserved automatically for every saved length"
+                        >
+                          {renameTemplateInfo.lengthToken}
+                        </div>
+                      </div>
+                    )}
+
+                    {renameTemplateInfo.suffix && (
+                      <div className="w-24 shrink-0">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
+                          Suffix
+                        </span>
+                        <input
+                          type="text"
+                          value={renameSuffix}
+                          onChange={(e) => setRenameSuffix(e.target.value)}
+                          className="w-full h-10 px-2.5 bg-white dark:bg-[#0b1329] border border-[#87C0CD]/50 dark:border-[#233554] rounded-xl font-mono text-xs font-bold text-[#113F67] dark:text-slate-100 focus:outline-none focus:border-[#226597]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Template Diff Summary */}
+                <div className="p-3 rounded-xl bg-[#E4F1F5]/50 dark:bg-[#0f1b36] border border-[#87C0CD]/30 dark:border-[#233554] flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono font-bold text-slate-500 dark:text-slate-400 line-through truncate">
+                    {renameTemplateInfo.baseTemplate}
+                  </span>
+                  <ArrowRight className="w-4 h-4 text-[#226597] dark:text-[#38bdf8] shrink-0" />
+                  <span className="font-mono font-extrabold text-emerald-700 dark:text-emerald-400 truncate">
+                    {newComposedTemplate || '—'}
+                  </span>
+                </div>
+
+                {hasAnyRenameConflict && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-start space-x-2 text-xs text-rose-700 dark:text-rose-300 font-semibold">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      One or more target part codes already exist for this product. Choose a different prefix before applying.
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenamePrefix(renameTemplateInfo.prefix);
+                      setRenameSuffix(renameTemplateInfo.suffix);
+                    }}
+                    disabled={isRenameUnchanged || renaming}
+                    className="px-3.5 py-2.5 rounded-xl text-xs font-bold border border-[#87C0CD]/40 dark:border-[#233554] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#1e2e4a] disabled:opacity-40 transition cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExecutePartCodeRename}
+                    disabled={!canSubmitRename}
+                    className="flex-1 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs rounded-xl shadow-md transition flex items-center justify-center space-x-2 cursor-pointer"
+                  >
+                    {renaming ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>
+                          Rename All ({renamePreviewRows.length}) {renamePreviewRows.length === 1 ? 'Variant' : 'Variants'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Column: Live Before -> After Preview Table */}
+          <div className="lg:col-span-7 min-w-0">
+            <div className="bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-2xl p-5 space-y-4 shadow-sm">
+              <div className="flex items-center justify-between border-b border-[#87C0CD]/20 dark:border-[#233554] pb-3">
+                <div className="flex items-center space-x-2">
+                  <Layers className="w-4 h-4 text-[#226597] dark:text-[#38bdf8]" />
+                  <h2 className="text-xs font-extrabold uppercase tracking-wider text-[#113F67] dark:text-slate-100">
+                    3. Affected Length Variants Preview ({renamePreviewRows.length})
+                  </h2>
+                </div>
+                {selectedRenameModel?.motor_type && (
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
+                    {selectedRenameModel.motor_type}
+                  </span>
+                )}
+              </div>
+
+              {renamePreviewRows.length === 0 ? (
+                <div className="p-10 text-center text-xs text-slate-400 italic">
+                  Select a product and part code model on the left to preview all affected length variants.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[#87C0CD]/30 dark:border-[#233554]">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-[#F3F9FB] dark:bg-[#0f1b36] text-[10px] font-extrabold uppercase tracking-wider text-[#113F67] dark:text-[#38bdf8] border-b border-[#87C0CD]/30 dark:border-[#233554]">
+                        <th className="px-3.5 py-2.5">Length</th>
+                        <th className="px-3.5 py-2.5">Current Part Code</th>
+                        <th className="px-2 py-2.5 text-center"></th>
+                        <th className="px-3.5 py-2.5">New Part Code</th>
+                        <th className="px-3.5 py-2.5 text-right">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#87C0CD]/20 dark:divide-[#233554]">
+                      {renamePreviewRows.map((row) => {
+                        const changed = row.oldPartCode !== row.newPartCode;
+                        return (
+                          <tr
+                            key={row.id}
+                            className={`transition ${
+                              row.hasConflict
+                                ? 'bg-rose-50/70 dark:bg-rose-950/30'
+                                : 'hover:bg-[#F3F9FB]/70 dark:hover:bg-[#1e2e4a]/50'
+                            }`}
+                          >
+                            <td className="px-3.5 py-2.5 font-extrabold text-[#113F67] dark:text-slate-200 whitespace-nowrap">
+                              {row.length}m
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                              {row.oldPartCode}
+                            </td>
+                            <td className="px-2 py-2.5 text-center text-slate-400">
+                              <ArrowRight className="w-3.5 h-3.5 mx-auto" />
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono font-extrabold whitespace-nowrap">
+                              <span
+                                className={
+                                  row.hasConflict
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : changed
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }
+                              >
+                                {row.newPartCode}
+                              </span>
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                              {row.hasConflict ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-900/50 dark:text-rose-300">
+                                  Conflict
+                                </span>
+                              ) : changed ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300">
+                                  Will Update
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                                  Unchanged
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       ) : (
-        /* Tab 2: Setup Overview Data Table & Controls Header Bar */
+        /* Tab 3: Setup Overview Data Table & Controls Header Bar */
         <div className="bg-white dark:bg-[#152238] border border-[#87C0CD]/40 dark:border-[#233554] rounded-2xl px-2.5 py-3.5 sm:px-3.5 sm:py-4 space-y-3.5 shadow-sm w-full">
           <div className="flex items-center justify-between gap-2 border-b border-[#87C0CD]/30 dark:border-[#233554] pb-3">
             <h2 className="text-sm font-extrabold text-[#113F67] dark:text-slate-100 font-display whitespace-nowrap shrink-0">

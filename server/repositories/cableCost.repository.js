@@ -1,5 +1,12 @@
-import { query } from '../config/database.js';
-import { getBasePartCodeTemplate, getModelGroupKey } from '../utils/partCode.js';
+import pool, { query } from '../config/database.js';
+import {
+  getBasePartCodeTemplate,
+  getModelGroupKey,
+  getVariantLength,
+  splitPartCodeTemplate,
+  buildRenamedPartCode,
+} from '../utils/partCode.js';
+import { AppError } from '../middlewares/error.middleware.js';
 
 export class CableCostRepository {
   formatRow(row) {
@@ -818,6 +825,134 @@ export class CableCostRepository {
     const sql = `UPDATE products SET price = ? WHERE id = ?`;
     await query(sql, [Math.round(calculatedSellingPrice), productId]);
     return { success: true, updated_price: Math.round(calculatedSellingPrice) };
+  }
+
+  /**
+   * Atomically rename the part code prefix (and optional suffix) across all sibling length variants
+   * belonging to a specific model group under a product.
+   */
+  async renameModelPartCodes({ productId, oldModelGroupKey, newPrefix, newSuffix = null }) {
+    const allRows = await query(
+      `SELECT id, product_id, part_code, motor_type, frame_size, default_length
+       FROM product_cable_costs
+       WHERE product_id = ?`,
+      [productId]
+    );
+
+    const normalizedOldKey = String(oldModelGroupKey || '').trim().toLowerCase();
+    const targetRows = allRows.filter(
+      (r) => getModelGroupKey(r.part_code, r.motor_type) === normalizedOldKey
+    );
+
+    if (targetRows.length === 0) {
+      throw new AppError('No part code variants found matching the selected model.', 404);
+    }
+
+    const firstTemplateInfo = splitPartCodeTemplate(targetRows[0].part_code);
+    const oldBaseTemplate = firstTemplateInfo.baseTemplate;
+    const cleanPrefix = String(newPrefix ?? '').trim();
+    const cleanSuffix =
+      newSuffix !== null && newSuffix !== undefined
+        ? String(newSuffix).trim()
+        : firstTemplateInfo.suffix;
+
+    const newBaseTemplate = firstTemplateInfo.lengthToken
+      ? `${cleanPrefix}${firstTemplateInfo.lengthToken}${cleanSuffix}`
+      : `${cleanPrefix}${cleanSuffix}`;
+
+    if (newBaseTemplate.toLowerCase() === oldBaseTemplate.toLowerCase()) {
+      throw new AppError('The new part code prefix is identical to the current part code.', 400);
+    }
+
+    const targetIdSet = new Set(targetRows.map((r) => String(r.id)));
+    const changes = targetRows.map((row) => {
+      const length = getVariantLength(row);
+      const newPartCode = buildRenamedPartCode(row, cleanPrefix, cleanSuffix);
+      return {
+        id: row.id,
+        length,
+        motor_type: row.motor_type || '',
+        old_part_code: row.part_code,
+        new_part_code: newPartCode,
+      };
+    });
+
+    // Check for duplicate targets within the rename batch itself
+    const batchSeen = new Set();
+    const batchDuplicates = [];
+    for (const ch of changes) {
+      const key = `${ch.new_part_code.toLowerCase()}__${(ch.motor_type || '').trim().toLowerCase()}`;
+      if (batchSeen.has(key)) {
+        batchDuplicates.push(ch.new_part_code);
+      }
+      batchSeen.add(key);
+    }
+    if (batchDuplicates.length > 0) {
+      throw new AppError(
+        `Rename would create duplicate part codes within this model: ${[...new Set(batchDuplicates)].join(', ')}`,
+        409
+      );
+    }
+
+    // Check for collisions against OTHER existing rows for the same product
+    const existingOtherMap = new Set();
+    for (const row of allRows) {
+      if (targetIdSet.has(String(row.id))) continue;
+      const otherKey = `${String(row.part_code || '').trim().toLowerCase()}__${(row.motor_type || '').trim().toLowerCase()}`;
+      existingOtherMap.add(otherKey);
+    }
+
+    const collisions = [];
+    for (const ch of changes) {
+      const checkKey = `${ch.new_part_code.toLowerCase()}__${(ch.motor_type || '').trim().toLowerCase()}`;
+      if (existingOtherMap.has(checkKey)) {
+        collisions.push(ch.new_part_code);
+      }
+    }
+
+    if (collisions.length > 0) {
+      throw new AppError(
+        `Cannot rename: the following part code(s) already exist for this product: ${[...new Set(collisions)].join(', ')}`,
+        409
+      );
+    }
+
+    // Execute all renames atomically in a single DB transaction
+    let conn;
+    try {
+      conn = await pool.getConnection();
+      await conn.beginTransaction();
+
+      for (const ch of changes) {
+        await conn.query(
+          `UPDATE product_cable_costs SET part_code = ? WHERE id = ? AND product_id = ?`,
+          [ch.new_part_code, ch.id, productId]
+        );
+      }
+
+      await conn.commit();
+    } catch (err) {
+      if (conn) {
+        try {
+          await conn.rollback();
+        } catch (rbErr) {
+          // Ignore rollback failure
+        }
+      }
+      throw err;
+    } finally {
+      if (conn) conn.release();
+    }
+
+    const newModelGroupKey = getModelGroupKey(newBaseTemplate, targetRows[0].motor_type);
+
+    return {
+      updatedCount: changes.length,
+      oldBaseTemplate,
+      newBaseTemplate,
+      newModelGroupKey,
+      changes,
+    };
   }
 }
 
